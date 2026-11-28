@@ -93,57 +93,109 @@ fail:
 	return FALSE;
 }
 
+/* Called under Server.lock. A cleared pending peer can no longer claim the device. */
+static void release_peer_socket(PeerWorker* worker)
+{
+	if (worker->peer)
+	{
+		(void)close(worker->socket);
+		worker->peer = NULL;
+	}
+}
+
+/* The listener joins pending negotiations. Only the pending peer joins the
+ * active worker, or the listener at shutdown after joining the pending peer. */
+static bool join_peer(Server* server, PeerWorker* worker, bool interrupt)
+{
+	EnterCriticalSection(&server->lock);
+	HANDLE thread = worker->thread;
+	if (interrupt && worker->peer)
+	{
+		(void)shutdown(worker->socket, SHUT_RDWR);
+		release_peer_socket(worker);
+	}
+	LeaveCriticalSection(&server->lock);
+	if (!thread)
+		return true;
+
+	DWORD status = WaitForSingleObject(thread, PEER_SHUTDOWN_JOIN_TIMEOUT_MS);
+	if (status == WAIT_TIMEOUT && !interrupt)
+	{
+		/* A stalled transport write may keep the peer from seeing its event. */
+		EnterCriticalSection(&server->lock);
+		if (worker->peer)
+			(void)shutdown(worker->socket, SHUT_RDWR);
+		LeaveCriticalSection(&server->lock);
+		status = WaitForSingleObject(thread, PEER_SHUTDOWN_JOIN_TIMEOUT_MS);
+	}
+	if (status != WAIT_OBJECT_0)
+	{
+		gateway_log("ERROR", "RDP peer thread 종료 대기 실패");
+		return false;
+	}
+	EnterCriticalSection(&server->lock);
+	worker->thread = NULL;
+	LeaveCriticalSection(&server->lock);
+	(void)CloseHandle(thread);
+	return true;
+}
+
+bool server_stop_peers(Server* server)
+{
+	return join_peer(server, &server->pending_peer, true) &&
+	       join_peer(server, &server->active_peer, true);
+}
+
 static bool client_claim_active(Client* client)
 {
 	Server* server = client->server;
 	EnterCriticalSection(&server->lock);
-	if (server->active || server->active_closing)
+	if (stop_requested || server->pending_peer.peer != client->peer)
 	{
 		LeaveCriticalSection(&server->lock);
-		gateway_log("WARN", "single-client 제한으로 새 RDP 연결을 거부합니다");
 		return false;
 	}
-	server->active = client;
-	client->owns_active_client = true;
+	if (server->active)
+	{
+		server->active->replaced = true;
+		(void)SetEvent(server->active->shutdown_event);
+		gateway_log("INFO", "새 RDP 연결이 기존 세션을 인계합니다");
+	}
 	LeaveCriticalSection(&server->lock);
-	return true;
+
+	if (!join_peer(server, &server->active_peer, false))
+		return false;
+
+	EnterCriticalSection(&server->lock);
+	const bool current = !stop_requested && server->pending_peer.peer == client->peer;
+	if (current)
+	{
+		server->active_peer = server->pending_peer;
+		server->pending_peer = (PeerWorker){ 0 };
+		server->active = client;
+		client->owns_active_client = true;
+	}
+	LeaveCriticalSection(&server->lock);
+	return current;
 }
 
 static void client_context_free(freerdp_peer* peer, rdpContext* context)
 {
 	(void)peer;
 	Client* client = (Client*)context;
-	client_stop(client);
+	if (!client->server)
+		return; /* Context initialization failed before the locks were ready. */
 	if (client->owns_active_client)
 	{
 		(void)client_release_all_inputs(client, NULL);
 		(void)server_set_stream_requested(client->server, false);
 		restore_http_stream(client->server);
-	}
-	if (client->server)
-	{
 		EnterCriticalSection(&client->server->lock);
-		if (client->owns_active_client && client->server->active == client)
-		{
-			client->server->active = NULL;
-			client->server->active_closing = true;
-		}
-		HANDLE shutdown_event = client->shutdown_event;
-		client->shutdown_event = NULL;
+		client->server->active = NULL;
 		LeaveCriticalSection(&client->server->lock);
-		if (shutdown_event)
-			(void)CloseHandle(shutdown_event);
 	}
-	if (client->video_thread)
-	{
-		(void)WaitForSingleObject(client->video_thread, 3000);
-		(void)CloseHandle(client->video_thread);
-	}
-	if (client->output_thread)
-	{
-		(void)WaitForSingleObject(client->output_thread, 3000);
-		(void)CloseHandle(client->output_thread);
-	}
+	if (client->shutdown_event)
+		(void)CloseHandle(client->shutdown_event);
 	if (client->output_wakeup)
 		(void)CloseHandle(client->output_wakeup);
 	if (client->avc_ack_event)
@@ -166,16 +218,10 @@ static void client_context_free(freerdp_peer* peer, rdpContext* context)
 	if (client->vcm && client->vcm != INVALID_HANDLE_VALUE)
 		WTSCloseServer(client->vcm);
 	h264_parameter_sets_free(&client->parameter_sets);
-	if (client->server && client->owns_active_client)
-	{
-		EnterCriticalSection(&client->server->lock);
-		client->server->active_closing = false;
-		LeaveCriticalSection(&client->server->lock);
-	}
 	if (client->output_lock_ready)
 		DeleteCriticalSection(&client->output_lock);
 	DeleteCriticalSection(&client->lock);
-	gateway_log("INFO", "RDP client 연결 종료 및 USB HID release 완료");
+	gateway_log("INFO", "RDP client 연결 종료");
 }
 
 static bool client_prepare_gfx(Client* client)
@@ -269,6 +315,12 @@ static BOOL peer_post_connect(freerdp_peer* peer)
 		return FALSE;
 	if (!client_claim_active(client))
 		return FALSE;
+	peer->context->input->KeyboardEvent = on_keyboard;
+	peer->context->input->UnicodeKeyboardEvent = on_unicode_keyboard;
+	peer->context->input->MouseEvent = on_mouse;
+	peer->context->input->RelMouseEvent = on_relative_mouse;
+	peer->context->input->ExtendedMouseEvent = on_extended_mouse;
+	peer->context->input->SynchronizeEvent = on_synchronize;
 	if (client->server->config.direct_gfx)
 	{
 		if (!client_prepare_gfx(client))
@@ -428,16 +480,10 @@ static bool configure_peer(freerdp_peer* peer, Server* server)
 		return false;
 
 	peer->PostConnect = peer_post_connect;
-	peer->context->input->KeyboardEvent = on_keyboard;
-	peer->context->input->UnicodeKeyboardEvent = on_unicode_keyboard;
-	peer->context->input->MouseEvent = on_mouse;
-	peer->context->input->RelMouseEvent = on_relative_mouse;
-	peer->context->input->ExtendedMouseEvent = on_extended_mouse;
-	peer->context->input->SynchronizeEvent = on_synchronize;
 	return peer->Initialize(peer) == TRUE;
 }
 
-DWORD WINAPI peer_thread(LPVOID argument)
+static DWORD WINAPI peer_thread(LPVOID argument)
 {
 	freerdp_peer* peer = (freerdp_peer*)argument;
 	Server* server = (Server*)peer->ContextExtra;
@@ -446,7 +492,7 @@ DWORD WINAPI peer_thread(LPVOID argument)
 
 	Client* client = (Client*)peer->context;
 	gateway_log("INFO", "TLS RDP client 연결 수락");
-	while (!client_should_stop(client))
+	while (!stop_requested && !client_should_stop(client))
 	{
 		HANDLE handles[MAX_EVENT_HANDLES] = WINPR_C_ARRAY_INIT;
 		DWORD count = peer->GetEventHandles(peer, handles, ARRAYSIZE(handles));
@@ -480,12 +526,34 @@ DWORD WINAPI peer_thread(LPVOID argument)
 	/* Stop output before Disconnect. IsWriteBlocked asserts if frontBio is
 	 * already cleared, and that abort takes the whole gateway down. */
 	client_stop(client);
+	if (client->video_thread)
+	{
+		(void)WaitForSingleObject(client->video_thread, INFINITE);
+		(void)CloseHandle(client->video_thread);
+	}
 	if (client->output_thread)
-		(void)WaitForSingleObject(client->output_thread, 1000);
+	{
+		(void)WaitForSingleObject(client->output_thread, INFINITE);
+		(void)CloseHandle(client->output_thread);
+	}
+	EnterCriticalSection(&server->lock);
+	const bool replaced = client->replaced;
+	LeaveCriticalSection(&server->lock);
+	if (replaced)
+	{
+		freerdp_set_error_info(client->context.rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
+		(void)freerdp_send_error_info(client->context.rdp);
+	}
 out:
 	if (peer->Disconnect)
 		peer->Disconnect(peer);
 	freerdp_peer_context_free(peer);
+	EnterCriticalSection(&server->lock);
+	if (server->pending_peer.peer == peer)
+		release_peer_socket(&server->pending_peer);
+	if (server->active_peer.peer == peer)
+		release_peer_socket(&server->active_peer);
+	LeaveCriticalSection(&server->lock);
 	freerdp_peer_free(peer);
 	return 0;
 }
@@ -493,26 +561,20 @@ out:
 BOOL peer_accepted(freerdp_listener* listener, freerdp_peer* peer)
 {
 	Server* server = (Server*)listener->info;
-	server_reap_finished_peer_thread(server);
-	EnterCriticalSection(&server->lock);
-	const bool thread_busy = server->peer_thread != NULL;
-	const bool active = server->active != NULL;
-	const bool closing = server->active_closing;
-	const bool busy = stop_requested || thread_busy || active || closing;
-	if (busy)
-	{
-		LeaveCriticalSection(&server->lock);
-		gateway_log("WARN",
-		            "single-client 제한으로 새 RDP 연결을 listener에서 거부합니다 peer_thread=%u active=%u closing=%u stop=%u",
-		            (unsigned)thread_busy, (unsigned)active, (unsigned)closing,
-		            (unsigned)stop_requested);
+	if (!join_peer(server, &server->pending_peer, true) || stop_requested)
 		return FALSE;
-	}
+	const int fd = dup(peer->sockfd);
+	if (fd < 0)
+		return FALSE;
 	peer->ContextExtra = server;
-	server->peer_thread = CreateThread(NULL, 0, peer_thread, peer, 0, NULL);
-	HANDLE thread = server->peer_thread;
+	EnterCriticalSection(&server->lock);
+	PeerWorker* pending = &server->pending_peer;
+	pending->peer = peer;
+	pending->socket = fd;
+	pending->thread = CreateThread(NULL, 0, peer_thread, peer, 0, NULL);
+	const bool started = pending->thread != NULL;
+	if (!started)
+		release_peer_socket(pending);
 	LeaveCriticalSection(&server->lock);
-	if (!thread)
-		return FALSE;
-	return TRUE;
+	return started;
 }

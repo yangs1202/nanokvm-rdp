@@ -50,7 +50,7 @@ bool server_set_stream_requested(Server* server, bool requested)
  * client, so restore the request the HTTP API made at startup. */
 void restore_http_stream(Server* server)
 {
-	if (server && server->http_api)
+	if (!stop_requested && server && server->http_api)
 		(void)server_set_stream_requested(server, true);
 }
 
@@ -62,54 +62,6 @@ bool request_video_idr(void* context, uint64_t video_source_epoch)
 	 * transport-epoch validation when it sends IDR_REQUEST. */
 	(void)video_source_epoch;
 	return server_send_control((Server*)context, NANOKVM_CONTROL_IDR_REQUEST, NULL, 0);
-}
-
-/* The peer thread exclusively performs FreeRDP teardown. Keep a running handle
- * until shutdown join; completed handles are reaped by listener admission so a
- * new peer can be accepted without outliving Server-owned state. */
-bool server_join_peer_thread(Server* server)
-{
-	HANDLE thread = NULL;
-	EnterCriticalSection(&server->lock);
-	if (server->active && server->active->shutdown_event)
-		(void)SetEvent(server->active->shutdown_event);
-	thread = server->peer_thread;
-	LeaveCriticalSection(&server->lock);
-	if (!thread)
-		return true;
-
-	const DWORD status = WaitForSingleObject(thread, PEER_SHUTDOWN_JOIN_TIMEOUT_MS);
-	if (status != WAIT_OBJECT_0)
-	{
-		gateway_log("ERROR", "RDP peer thread가 종료 시간 제한 내에 정리되지 않았습니다");
-		return false;
-	}
-
-	EnterCriticalSection(&server->lock);
-	if (server->peer_thread == thread)
-		server->peer_thread = NULL;
-	LeaveCriticalSection(&server->lock);
-	(void)CloseHandle(thread);
-	return true;
-}
-
-/* Listener callbacks run on the main thread. Reap a completed peer handle before
- * admission, while leaving a running handle as an explicit single-client gate. */
-void server_reap_finished_peer_thread(Server* server)
-{
-	HANDLE thread = NULL;
-	EnterCriticalSection(&server->lock);
-	if (server->peer_thread && WaitForSingleObject(server->peer_thread, 0) == WAIT_OBJECT_0)
-	{
-		thread = server->peer_thread;
-		server->peer_thread = NULL;
-	}
-	LeaveCriticalSection(&server->lock);
-	if (thread)
-	{
-		(void)CloseHandle(thread);
-		gateway_log("INFO", "종료된 RDP peer thread handle을 재사용 가능 상태로 회수했습니다");
-	}
 }
 
 DWORD WINAPI control_thread(LPVOID argument)

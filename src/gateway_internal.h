@@ -104,13 +104,23 @@ typedef struct
 typedef struct Server Server;
 typedef struct Client Client;
 
+/* A duplicated socket lets a join interrupt blocked negotiation or I/O
+ * without racing FreeRDP's ownership of its descriptor. */
+typedef struct
+{
+	HANDLE thread;
+	freerdp_peer* peer;
+	int socket;
+} PeerWorker;
+
 struct Server
 {
 	GatewayConfig config;
 	CRITICAL_SECTION lock;
 	int control_listener;
 	HANDLE control_thread;
-	HANDLE peer_thread;
+	PeerWorker pending_peer;
+	PeerWorker active_peer;
 	AgentTransport transport;
 	DeviceSession* device_session;
 	HttpApi* http_api;
@@ -120,7 +130,6 @@ struct Server
 	uint64_t next_keepalive_at;
 	int8_t keepalive_dx;
 	Client* active;
-	bool active_closing;
 };
 
 struct Client
@@ -151,6 +160,7 @@ struct Client
 	HANDLE avc_ack_event;
 	bool stopping;
 	bool owns_active_client;
+	bool replaced; /* guarded by Server.lock */
 	bool direct_gfx_active;
 	bool bitmap_fallback_active;
 	bool gfx_ready;
@@ -193,8 +203,6 @@ bool server_send_control(Server* server, uint8_t type, const void* payload, uint
 bool server_set_stream_requested(Server* server, bool requested);
 void restore_http_stream(Server* server);
 bool request_video_idr(void* context, uint64_t video_source_epoch);
-bool server_join_peer_thread(Server* server);
-void server_reap_finished_peer_thread(Server* server);
 DWORD WINAPI control_thread(LPVOID argument);
 int open_control_listener(const char* host, uint16_t port);
 uint64_t transport_clock(void* context);
@@ -230,7 +238,7 @@ BOOL on_relative_mouse(rdpInput* input, UINT16 flags, INT16 x_delta, INT16 y_del
 /* src/rdp_peer.c */
 bool client_should_stop(Client* client);
 void client_stop(Client* client);
-DWORD WINAPI peer_thread(LPVOID argument);
+bool server_stop_peers(Server* server);
 BOOL peer_accepted(freerdp_listener* listener, freerdp_peer* peer);
 
 #endif

@@ -112,16 +112,16 @@ static bool gateway_stop(Server* server, GatewayRuntime* runtime)
 		(void)CloseHandle(server->http_video_thread);
 		server->http_video_thread = NULL;
 	}
-	http_api_destroy(server->http_api);
-	server->http_api = NULL;
 	if (runtime->listener)
 	{
 		runtime->listener->Close(runtime->listener);
 		freerdp_listener_free(runtime->listener);
 		runtime->listener = NULL;
 	}
-	if (runtime->lock_ready && !server_join_peer_thread(server))
+	if (runtime->lock_ready && !server_stop_peers(server))
 		return false;
+	http_api_destroy(server->http_api);
+	server->http_api = NULL;
 	if (server->control_listener >= 0)
 	{
 		(void)shutdown(server->control_listener, SHUT_RDWR);
