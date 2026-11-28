@@ -14,7 +14,7 @@
 - **`nanokvm-agent`** runs on the NanoKVM device. It reads H.264 Annex-B frames from `libkvm.so`, packetizes them as RTP/H.264, and forwards RDP input as USB HID reports.
 - **`nanokvm-rdp-gateway`** runs on a separate host. It receives the stream, decodes it with FFmpeg, and serves the resulting desktop through an RDP listener backed by FreeRDP.
 
-The project supports one NanoKVM device and one connected RDP client at a time.
+The project supports one NanoKVM device and one connected RDP client at a time. When a new client completes RDP negotiation, the gateway disconnects the previous client and releases its held keys and mouse buttons before handing control to the new session.
 
 ## Architecture
 
